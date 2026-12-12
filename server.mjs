@@ -1,3 +1,4 @@
+import { pathToFileURL } from "node:url";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { classify } from "./mock-ai.mjs";
@@ -12,18 +13,51 @@ function json(response, status, body) {
 async function handleTriage(request, response) {
   const chunks = [];
   for await (const chunk of request) chunks.push(chunk);
-  const { text } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  const result = JSON.parse(await classify(text));
-  return json(response, 200, { status: "ready", ...result });
+  let input;
+  try {
+    input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    return json(response, 400, { status: "invalid_input" });
+  }
+  if (typeof input?.text !== "string" || !input.text.trim()) {
+    return json(response, 400, { status: "invalid_input" });
+  }
+
+  const controller = new AbortController();
+  let timer;
+  try {
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error("AI timeout"));
+      }, 300);
+    });
+    const raw = await Promise.race([
+      classify(input.text, { signal: controller.signal }), timeout,
+    ]);
+    const result = JSON.parse(raw);
+    if (!result || !["delivery", "pricing", "other"].includes(result.topic) ||
+        typeof result.draft !== "string" || !result.draft.trim()) {
+      throw new Error("Invalid AI output");
+    }
+    return json(response, 200, {
+      status: "ready", topic: result.topic, draft: result.draft,
+    });
+  } catch {
+    return json(response, 200, { status: "manual_review", topic: null, draft: null });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-createServer(async (request, response) => {
-  if (request.method === "GET" && request.url === "/") {
+export const server = createServer(async (request, response) => {
+  const pathname = request.url.split("?", 1)[0];
+  if (request.method === "GET" && pathname === "/") {
     response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     response.end(html);
     return;
   }
-  if (request.method !== "POST" || request.url !== "/api/triage") {
+  if (request.method !== "POST" || pathname !== "/api/triage") {
     return json(response, 404, { status: "not_found" });
   }
   try {
@@ -31,4 +65,8 @@ createServer(async (request, response) => {
   } catch {
     json(response, 500, { status: "server_error" });
   }
-}).listen(Number(process.env.PORT || 3000), "127.0.0.1");
+});
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  server.listen(Number(process.env.PORT || 3000), "127.0.0.1");
+}
